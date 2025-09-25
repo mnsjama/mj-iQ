@@ -1,0 +1,186 @@
+# WARNING: This script is for educational purposes only. Binary options trading involves high risk and can result in the loss of your entire investment.
+# No strategy guarantees success; historical backtests may show win rates above 60%, but past performance is not indicative of future results.
+# Always test on a DEMO account first. IQ Option may prohibit or restrict the use of bots—check their terms of service before using on a REAL account.
+# Do not use this script for real trading without thorough understanding and backtesting.
+# This script uses unofficial API wrappers and does not involve hacking or illegal activities.
+
+import pandas as pd
+import numpy as np
+import time
+import sys
+from ejtraderIQ import IQOption
+
+# Function to detect bullish engulfing pattern
+def is_bullish_engulfing(df):
+    if len(df) < 2:
+        return False
+    prev = df.iloc[-2]
+    curr = df.iloc[-1]
+    # Previous candle bearish, current bullish, current engulfs previous body
+    if (prev['close'] < prev['open']) and (curr['close'] > curr['open']) and \
+       (curr['open'] < prev['close']) and (curr['close'] > prev['open']):
+        return True
+    return False
+
+# Function to detect bearish engulfing pattern
+def is_bearish_engulfing(df):
+    if len(df) < 2:
+        return False
+    prev = df.iloc[-2]
+    curr = df.iloc[-1]
+    # Previous candle bullish, current bearish, current engulfs previous body
+    if (prev['close'] > prev['open']) and (curr['close'] < curr['open']) and \
+       (curr['open'] > prev['close']) and (curr['close'] < prev['open']):
+        return True
+    return False
+
+# Function to calculate simple moving average
+def calculate_sma(series, period):
+    return series.rolling(window=period).mean()
+
+# Function to calculate Bollinger Bands
+def calculate_bollinger_bands(df, period=20, std_dev=2):
+    sma = calculate_sma(df['close'], period)
+    std = df['close'].rolling(window=period).std()
+    upper = sma + (std * std_dev)
+    lower = sma - (std * std_dev)
+    return upper, sma, lower
+
+# Main script
+def main():
+    # User inputs
+    email = input("Enter your IQ Option email: ")
+    password = input("Enter your IQ Option password: ")
+    account_type = input("Enter account type (DEMO or REAL): ").upper()
+    symbol = "EURUSD"  # Example symbol
+    timeframe = "M1"   # 1-minute timeframe
+    candle_count = 50  # Number of candles to fetch for analysis
+    risk_percentage = 0.01  # 1% of balance per trade
+    turbo = True  # Use turbo options for 1-minute expiration
+
+    # Connect to IQ Option
+    api = IQOption(email, password, account_type)
+    print(f"Connected to {account_type} account.")
+
+    # Subscribe to live data
+    api.subscribe(symbol, timeframe)
+    print(f"Subscribed to {symbol} {timeframe} live stream.")
+
+    try:
+        while True:
+            # Fetch latest historical candles (OHLC)
+            history = api.history(symbol, timeframe, candle_count)
+            if history is None or len(history) < candle_count:
+                print("Error fetching history. Retrying...")
+                time.sleep(5)
+                continue
+
+            df = pd.DataFrame(history)
+            df.set_index('date', inplace=True)  # Assuming 'date' is the index column
+
+            # Compute indicators
+            df['sma8'] = calculate_sma(df['close'], 8)
+            df['sma21'] = calculate_sma(df['close'], 21)
+            upper_bb, middle_bb, lower_bb = calculate_bollinger_bands(df)
+
+            # Get latest values
+            current_close = df['close'].iloc[-1]
+            prev_close = df['close'].iloc[-2]
+            sma8_current = df['sma8'].iloc[-1]
+            sma8_prev = df['sma8'].iloc[-2]
+            sma21_current = df['sma21'].iloc[-1]
+            sma21_prev = df['sma21'].iloc[-2]
+            bb_width_current = upper_bb.iloc[-1] - lower_bb.iloc[-1]
+            bb_width_prev = upper_bb.iloc[-2] - lower_bb.iloc[-2]
+
+            # Simple support/resistance (min/max of last 20 lows/highs)
+            support = df['low'].iloc[-20:].min()
+            resistance = df['high'].iloc[-20:].max()
+
+            # Check payout before trading
+            payout = api.payout(symbol)
+            if payout < 70:  # Arbitrary threshold for good payout
+                print(f"Low payout ({payout}%). Skipping trade.")
+                time.sleep(10)
+                continue
+
+            # Get balance
+            balance = api.balance()
+            volume = max(1, min(balance * risk_percentage, 100))  # Min $1, max $100 for safety
+
+            # Entry conditions for BUY (Call)
+            buy_condition = False
+            reason = ""
+            if is_bullish_engulfing(df) and current_close > support and bb_width_current > bb_width_prev:
+                buy_condition = True
+                reason = "Bullish Engulfing at support with BB expansion"
+            elif (sma8_prev < sma21_prev and sma8_current > sma21_current) and current_close > support and bb_width_current > bb_width_prev:
+                buy_condition = True
+                reason = "SMA8 crossover above SMA21 in uptrend with BB expansion"
+
+            if buy_condition:
+                print(f"Buy signal: {reason}")
+                trade_id = api.buy(volume, symbol, timeframe, turbo=turbo)
+                if trade_id:
+                    # Wait for expiration (approx 60 seconds for M1 turbo)
+                    time.sleep(60)
+                    win = api.checkwin(trade_id)
+                    if win > 0:
+                        print(f"WIN: +{win}")
+                    elif win < 0:
+                        print(f"LOSS: {win}")
+                    else:
+                        print("TIE")
+                else:
+                    print("Failed to place buy trade.")
+
+            # Entry conditions for SELL (Put)
+            sell_condition = False
+            if is_bearish_engulfing(df) and current_close < resistance and bb_width_current > bb_width_prev:
+                sell_condition = True
+                reason = "Bearish Engulfing at resistance with BB expansion"
+            elif (sma8_prev > sma21_prev and sma8_current < sma21_current) and current_close < resistance and bb_width_current > bb_width_prev:
+                sell_condition = True
+                reason = "SMA8 crossover below SMA21 in downtrend with BB expansion"
+
+            if sell_condition:
+                print(f"Sell signal: {reason}")
+                trade_id = api.sell(volume, symbol, timeframe, turbo=turbo)
+                if trade_id:
+                    time.sleep(60)
+                    win = api.checkwin(trade_id)
+                    if win > 0:
+                        print(f"WIN: +{win}")
+                    elif win < 0:
+                        print(f"LOSS: {win}")
+                    else:
+                        print("TIE")
+                else:
+                    print("Failed to place sell trade.")
+
+            # Check remaining time to next candle close (avoid trading near end)
+            remaining = api.remaning(timeframe)  # Note: Might be 'remaining' in actual lib
+            if remaining < 10:  # Don't trade in last 10 seconds
+                time.sleep(remaining)
+
+            # Sleep briefly to avoid overload
+            time.sleep(5)
+
+    except KeyboardInterrupt:
+        print("Manual stop initiated.")
+    except Exception as e:
+        print(f"Error: {e}")
+    finally:
+        api.unsubscribe(symbol, timeframe)
+        print("Unsubscribed and exiting.")
+
+if __name__ == "__main__":
+    main()
+
+# Suggested improvements based on research:
+# - Backtest the strategy using historical data from api.history() over longer periods to verify win rates (aim for >60% based on common strategies from forums like Reddit and ForexFactory).
+# - Integrate a news calendar (e.g., via external API like forex-factory if possible, but requires additional setup as code has no internet access).
+# - Add more confirmations like RSI to avoid overbought/oversold conditions.
+# - Use machine learning for pattern recognition instead of manual rules.
+# - Monitor for disconnections and auto-reconnect.
+# - Log all trades to a file for analysis.
